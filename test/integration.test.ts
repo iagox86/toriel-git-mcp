@@ -217,6 +217,31 @@ test("net tool runs the command and a missing remote surfaces git's own error", 
   await pinned.expectError(pinned.callTool("git_net", ["push"]), /no configured push destination|exit code/);
 });
 
+// Regression: a rebase --continue launched an editor that inherited git's
+// stdout pipe and outlived git, so "close" never fired and the server hung
+// past the client's request timeout. The server must answer on git's exit.
+test("editor children holding the output pipe cannot hang a response", async () => {
+  const editor = path.join(repo, "hold-pipe-editor.sh");
+  fs.writeFileSync(editor, "#!/bin/sh\nsleep 60 &\nexit 0\n");
+  fs.chmodSync(editor, 0o755);
+  git(repo, ["config", "core.editor", editor]);
+
+  const start = Date.now();
+  const result = await pinned.callTool("git_write", [
+    "commit",
+    "--allow-empty",
+    "--edit",
+    "-m",
+    "editor regression",
+  ]);
+  const elapsed = Date.now() - start;
+
+  assert.equal(result.isError, false, `wanted success, got: ${result.content[0].text}`);
+  assert.match(result.content[0].text, /editor regression/);
+  assert.ok(elapsed < 10_000, `call took ${elapsed}ms; the pipe-holding editor hung the response`);
+  git(repo, ["config", "--unset", "core.editor"]);
+}, { timeout: 20_000 });
+
 test("unpermitted subcommands are refused everywhere", async () => {
   await pinned.expectError(pinned.callTool("git_read", ["daemon"]), /not permitted/);
   await pinned.expectError(pinned.callTool("git_write", ["daemon"]), /not permitted/);

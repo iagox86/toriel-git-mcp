@@ -47,6 +47,13 @@ export function sanitizeEnv(base: NodeJS.ProcessEnv = process.env): Record<strin
   env.GIT_OPTIONAL_LOCKS = "0";
   env.GIT_PAGER = "cat";
   env.PAGER = "cat";
+  // This server has no terminal and no user watching it: an editor that
+  // launches here either fails or hangs forever. git falls back to VISUAL/
+  // EDITOR/vi when GIT_EDITOR is merely unset, so force a no-op editor
+  // instead - editor-driven flows (rebase --continue, commit --edit) then
+  // keep their default messages and return immediately.
+  env.GIT_EDITOR = "true";
+  env.GIT_SEQUENCE_EDITOR = "true";
   return env;
 }
 
@@ -63,6 +70,7 @@ export async function runGit(
     let stdout = "";
     let stderr = "";
     let truncated = false;
+    let timedOut = false;
     let done = false;
 
     // shell: false and an argv array - nothing here is ever interpreted by a
@@ -95,6 +103,7 @@ export async function runGit(
 
     const timer = setTimeout(() => {
       truncated = true;
+      timedOut = true;
       child.kill("SIGKILL");
     }, timeoutMs);
     timer.unref?.();
@@ -111,8 +120,18 @@ export async function runGit(
     child.on("error", (err) => {
       finish({ code: null, stdout, stderr, truncated, timedOut: false, error: String(err) });
     });
+    child.on("exit", (code) => {
+      // git exits, but children it spawned (an editor, say) can inherit our
+      // stdout/stderr pipes and keep them open, in which case "close" never
+      // fires and we would hang past the caller's request timeout. Answer on
+      // exit; a late "close" simply loses whatever dribbled in after.
+      const grace = setTimeout(() => {
+        finish({ code, stdout, stderr, truncated, timedOut });
+      }, 250);
+      grace.unref?.();
+    });
     child.on("close", (code) => {
-      finish({ code, stdout, stderr, truncated, timedOut: truncated && code === null });
+      finish({ code, stdout, stderr, truncated, timedOut });
     });
   });
 }
