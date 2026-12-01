@@ -36,29 +36,49 @@ so an agent that should only commit had to be granted the whole facade. The two
 verbs take named fields and build their own argv, so "may stage and commit" can
 be granted as a class without granting the rest:
 
-```json
-{ "paths": ["src/a.ts", "README.md"] }                       // git_add
-{ "message": "Fix the parser", "paths": ["src/a.ts"] }        // git_commit; paths optional
-```
+`git_add` takes `{ "paths": ["src/a.ts", "README.md"] }`; `git_commit` takes
+`{ "message": "Fix the parser", "paths": ["src/a.ts"] }` (`paths` optional). Both
+also take `repo` on a server that is not pinned.
 
 - `git_add` runs `git add -- <paths>`; `["."]` stages everything. A path is
-  always a path, never a flag, whatever it looks like.
+  always a path, never a flag, whatever it looks like. Paths are git
+  pathspecs, relative to the repository path (the worktree root, or the
+  directory given as `repo`): globs and `:(...)` magic work.
 - `git_commit` runs `git commit -m <message> [-- <paths>]`. With `paths` it
-  commits only those paths' current content (stage new files first); without,
-  what is staged. There is no `--amend`, `--allow-empty`, `-a` or signing flag,
-  and no way to add one: any field other than `message`, `paths` and `repo` is
-  refused, `args` included.
+  commits only those paths' current content and leaves other staged changes
+  staged (stage new files first: an untracked path is git's own error);
+  without, what is staged. There is no `--amend`, `--allow-empty`, `-a` or
+  signing flag, and no way to add one: any field other than `message`, `paths`
+  and `repo` is refused, `args` included. A message that says `--amend` is only
+  a message.
+- Limits: at most 1000 paths per call, each 1-4096 bytes (UTF-8), 256 KiB in
+  all; a message of at most 64 KiB; no NUL byte anywhere.
 - Both carry the same floor as the facade (pinned repository, sanitized
   environment, output cap, timeout) and are annotated `destructiveHint: false`.
-- **Hooks do not run on `git_commit`** unless the server was started with
-  `--hooks`. A hook is a program the repository names, and a tracked one
-  (husky, `.githooks`) is a file an agent can edit; running it from a verb
-  granted as a class would let an agent run what it wrote. The server passes
-  `-c core.hooksPath=/dev/null`; a `--hooks` entry is a deliberate choice made
-  in the MCP config, never by the caller. Your own pre-commit checks do not run
-  for agent commits unless you opt in.
-- Other repository config still applies (`gpg.program`, `core.fsmonitor`, ...).
-  Only `git_write` can change it (it takes any argv, so it stays an ask).
+- **Hooks do not run on `git_add` or `git_commit`** unless the server was
+  started with `--hooks`. A hook is a program the repository names, and a
+  tracked one (husky, `.githooks`) is a file an agent can edit; running it from
+  a verb granted as a class would let an agent run what it wrote. Git has two
+  ways to name a hook and the server closes both: `-c core.hooksPath=/dev/null`
+  makes every file-based lookup (`.git/hooks`, a tracked `core.hooksPath`) find
+  nothing, and `-c hook.<event>.enabled=false` for every event silences the
+  hooks a repository's config declares (`hook.<name>.event` and `.command`,
+  git 2.54+), which `hooksPath` does not touch. On a git that predates config
+  hooks the second is ignored and unneeded. `git add` runs hooks too
+  (`post-index-change`), hence both verbs. A `--hooks` entry is a deliberate
+  choice made in the MCP config, never by the caller. Your own pre-commit checks
+  do not run for agent commits unless you opt in.
+- **The switch belongs to the verbs.** `git_write ["commit", ...]` is plain git
+  and still runs the repository's hooks.
+- **What still runs from the repository's config with hooks off:** programs git
+  starts for reasons other than hooks. A `clean`/`smudge` filter that a tracked
+  `.gitattributes` selects (Git LFS is the usual one) runs on `git add` and on
+  `git commit -- <paths>`; `gpg.program` runs when commit signing is on;
+  `core.fsmonitor` can name a program. A tracked file can pick a filter by
+  name, but the filter's command lives in config, and through this server's
+  tools only `git_write` (which takes any argv, so it stays an ask) can change
+  config. Anything that can write `.git/config` by another route (a file tool
+  with access to the git directory) can plant one that a verb then runs.
 
 `git_write` still accepts `add` and `commit` with any arguments, so existing
 configs keep working.
@@ -75,7 +95,7 @@ that owns them.
 Defense in depth, two layers:
 
 1. The permission layer (e.g. pi-permission-system) decides whether a call to
-   `git_read`/`git_write`/`git_net` is allowed at all.
+   `git_read`/`git_write`/`git_net`/`git_add`/`git_commit` is allowed at all.
 2. The server itself enforces a floor on every call, including allowed ones:
    - The repository is pinned once at startup via `--repository`; `git -C` is
      prepended by the server and `-C`, `--git-dir`, `--work-tree`,
@@ -101,7 +121,8 @@ escape.
   "mcpServers": {
     "git": {
       "command": "node",
-      "args": ["/home/ron/projects/toriel-git-mcp/src/index.ts", "--repository", "/home/ron/projects/whatever"]    }
+      "args": ["/home/ron/projects/toriel-git-mcp/src/index.ts", "--repository", "/home/ron/projects/whatever"]
+    }
   }
 }
 ```

@@ -75,13 +75,17 @@ export function buildTools(repo?: string): ToolSpec[] {
   ];
 }
 
-/** The repository a call runs in: the pinned one, or the one the call names; or why neither works. */
-function resolveRepo(pinned: string | undefined, requested: unknown): { path: string } | { error: string } {
+/**
+ * The repository a call runs in: the pinned one, or the one the call names; or why neither works. Shared by the facade tools
+ * and the verbs. A null `repo` counts as omitted, as a client that sends null for an unset field means it.
+ */
+function resolveRepo(pinned: string | undefined, given: unknown): { path: string } | { error: string } {
+  const requested = given ?? undefined;
   if (pinned) {
     return requested !== undefined ? { error: `this server is pinned to ${pinned}; omit the repo argument` } : { path: pinned };
   }
   if (typeof requested !== "string" || requested.trim() === "") {
-    return { error: 'repo is required: pass the path to the repository or worktree, e.g. { args: ["status"], repo: "/home/me/project" }' };
+    return { error: 'repo is required: pass the path to the repository or worktree, e.g. repo: "/home/me/project"' };
   }
   return { path: expandRepoPath(requested) };
 }
@@ -120,6 +124,9 @@ export function createHandler(repo?: string, options: ServerOptions = {}): RpcHa
     };
     const verb = verbNamed(name);
     if (verb) {
+      if (args !== undefined && (typeof args !== "object" || args === null || Array.isArray(args))) {
+        throw invalidParams("arguments must be an object of named fields, e.g. { \"paths\": [\"a.txt\"] }");
+      }
       const fields = (args ?? {}) as Record<string, unknown>;
       const where = resolveRepo(repo, fields.repo);
       if ("error" in where) {
@@ -149,23 +156,11 @@ export function createHandler(repo?: string, options: ServerOptions = {}): RpcHa
       );
     }
 
-    let repoPath: string;
-    const requested = (args?.repo as unknown) ?? undefined;
-    if (repo) {
-      if (requested !== undefined) {
-        return errorResult(
-          `this server is pinned to ${repo}; omit the repo argument`,
-        );
-      }
-      repoPath = repo;
-    } else {
-      if (typeof requested !== "string" || requested.trim() === "") {
-        return errorResult(
-          'repo is required: pass the path to the repository or worktree, e.g. { args: ["status"], repo: "/home/me/project" }',
-        );
-      }
-      repoPath = expandRepoPath(requested);
+    const where = resolveRepo(repo, (args as { repo?: unknown } | undefined)?.repo);
+    if ("error" in where) {
+      return errorResult(where.error);
     }
+    const repoPath = where.path;
 
     const violation = floorViolation(argv);
     if (violation) {

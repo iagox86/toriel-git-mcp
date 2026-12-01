@@ -3,18 +3,35 @@
 // rebase or branch -D. Nothing a caller sends becomes a flag: paths always follow `--`, the message is the value of `-m`, and the
 // fixed parts (no --amend, no --allow-empty, no -a, no --no-verify) are not options at all. Pure, so it is unit tested directly.
 
-/** The most paths one call may name, and the longest one: a bound on argv, not a statement about repositories. */
+/**
+ * Bounds on argv, not statements about repositories: how many paths, how long each (in bytes: a path is UTF-8 on the command
+ * line), and how many in all. Linux limits one argument to 128 KiB and all of argv to about 2 MiB; these keep well inside.
+ */
 export const MAX_PATHS = 1000;
-export const MAX_PATH_LENGTH = 4096;
+export const MAX_PATH_BYTES = 4096;
+export const MAX_PATHS_TOTAL_BYTES = 256 * 1024;
 /** The longest commit message, in bytes. */
 export const MAX_MESSAGE_BYTES = 64 * 1024;
 
 /**
- * Config `git_commit` runs with unless the server was started with --hooks. A hook is a program the repository names, and
- * the tracked ones (husky, .githooks) are files an agent can edit; running them from a verb granted as a class would let an
- * agent run what it wrote. Pointing hooksPath at /dev/null makes every hook lookup fail, which git treats as "no hook".
+ * Every hook event git knows (githooks(5), git 2.56). Config-declared hooks (hook.<name>.event and .command in the repository's
+ * config) ignore core.hooksPath, but hook.<event>.enabled=false silences all hooks of an event, whatever their name.
  */
-export const HOOKS_OFF: readonly string[] = ["core.hooksPath=/dev/null"];
+export const HOOK_EVENTS: readonly string[] = [
+  "applypatch-msg", "pre-applypatch", "post-applypatch", "pre-commit", "pre-merge-commit", "prepare-commit-msg", "commit-msg",
+  "post-commit", "pre-rebase", "post-checkout", "post-merge", "pre-push", "pre-receive", "update", "proc-receive", "post-receive",
+  "post-update", "reference-transaction", "push-to-checkout", "pre-auto-gc", "post-rewrite", "sendemail-validate",
+  "fsmonitor-watchman", "p4-changelist", "p4-prepare-changelist", "p4-post-changelist", "p4-pre-submit", "post-index-change",
+];
+
+/**
+ * Config the verbs run with unless the server was started with --hooks. A hook is a program the repository names, and the
+ * tracked ones (husky, .githooks) are files an agent can edit; running them from a verb granted as a class would let an agent
+ * run what it wrote. Two layers, since each misses what the other catches: core.hooksPath pointed at /dev/null makes every
+ * file-based hook lookup fail (git treats that as "no hook"), and hook.<event>.enabled=false silences the hooks the repository's
+ * config declares, which hooksPath does not touch. `git add` runs hooks too (post-index-change), so both verbs get this.
+ */
+export const HOOKS_OFF: readonly string[] = ["core.hooksPath=/dev/null", ...HOOK_EVENTS.map((event) => `hook.${event}.enabled=false`)];
 
 export type VerbName = "git_add" | "git_commit";
 
@@ -42,10 +59,16 @@ function pathsOf(value: unknown, required: boolean): { paths: string[] } | { err
   if (value.length > MAX_PATHS) {
     return { error: `at most ${MAX_PATHS} paths per call (got ${value.length})` };
   }
+  let total = 0;
   for (const p of value as string[]) {
-    if (p === "" || p.length > MAX_PATH_LENGTH || p.includes("\0")) {
-      return { error: `a path must be 1-${MAX_PATH_LENGTH} characters with no NUL byte` };
+    const bytes = Buffer.byteLength(p, "utf8");
+    total += bytes;
+    if (p === "" || bytes > MAX_PATH_BYTES || p.includes("\0")) {
+      return { error: `a path must be 1-${MAX_PATH_BYTES} bytes with no NUL byte` };
     }
+  }
+  if (total > MAX_PATHS_TOTAL_BYTES) {
+    return { error: `the paths add up to ${total} bytes; at most ${MAX_PATHS_TOTAL_BYTES} per call` };
   }
   return { paths: value as string[] };
 }
@@ -65,13 +88,13 @@ export const VERBS: readonly Verb[] = [
   {
     name: "git_add",
     description:
-      "Stage files: git add -- <paths>. Paths are relative to the repository; use [\".\"] for everything. Takes no flags (no -f, -A, -p, -u). Deletions are staged with the same call naming the deleted path.",
+      "Stage files: git add -- <paths>. Paths are git pathspecs relative to the repository path (globs and :(...) magic work); use [\".\"] for everything. Takes no flags (no -f, -A, -p, -u). Deletions are staged with the same call naming the deleted path. Git hooks do not run unless the server was started with --hooks; filters a .gitattributes selects (LFS, say) still do.",
     annotations: { destructiveHint: false, idempotentHint: true, openWorldHint: false },
     properties: {
-      paths: { type: "array", items: { type: "string" }, minItems: 1, maxItems: MAX_PATHS, description: "Paths to stage, relative to the repository." },
+      paths: { type: "array", items: { type: "string", minLength: 1, maxLength: MAX_PATH_BYTES }, minItems: 1, maxItems: MAX_PATHS, description: "Paths (pathspecs) to stage, relative to the repository path." },
     },
     required: ["paths"],
-    build(args) {
+    build(args, options) {
       const bad = unknownField(args, ["paths", "repo"], "git_add");
       if (bad) {
         return { error: bad };
@@ -80,17 +103,17 @@ export const VERBS: readonly Verb[] = [
       if ("error" in p) {
         return p;
       }
-      return { argv: ["add", "--", ...p.paths], config: [] };
+      return { argv: ["add", "--", ...p.paths], config: options.hooks ? [] : [...HOOKS_OFF] };
     },
   },
   {
     name: "git_commit",
     description:
-      "Commit what is staged: git commit -m <message>. With paths, commit only those paths' current content (stage new files with git_add first). No --amend, no --allow-empty, no -a, no signing flags; git hooks do not run unless the server was started with --hooks. An empty commit is an error.",
+      "Commit what is staged: git commit -m <message>. With paths (git pathspecs relative to the repository path), commit only those paths' current content and leave other staged changes staged; stage new files with git_add first, since an untracked path is an error. No --amend, no --allow-empty, no -a, no signing flags; git hooks do not run unless the server was started with --hooks. An empty commit is an error.",
     annotations: { destructiveHint: false, idempotentHint: false, openWorldHint: false },
     properties: {
       message: { type: "string", minLength: 1, description: "The commit message, subject and body." },
-      paths: { type: "array", items: { type: "string" }, maxItems: MAX_PATHS, description: "Commit only these paths (relative to the repository). Omit to commit the staged changes." },
+      paths: { type: "array", items: { type: "string", minLength: 1, maxLength: MAX_PATH_BYTES }, maxItems: MAX_PATHS, description: "Commit only these paths (pathspecs relative to the repository path). Omit to commit the staged changes." },
     },
     required: ["message"],
     build(args, options) {

@@ -260,6 +260,10 @@ function gitOut(cwd: string, args: string[]): string {
   return execFileSync("git", ["-C", cwd, ...args], { env: GIT_ENV, encoding: "utf8" });
 }
 
+test("settle what earlier tests left staged, so the verb tests start from a clean index", () => {
+  gitOut(repo, ["commit", "-q", "-m", "settle earlier tests", "--allow-empty"]);
+});
+
 test("git_add then git_commit commit new work, in a pinned repository and a worktree", async () => {
   fs.writeFileSync(path.join(repo, "one.txt"), "1\n");
   assert.equal((await verb(pinned, "git_add", { paths: ["one.txt"] })).isError, false);
@@ -286,6 +290,16 @@ test("git_commit with paths commits only those, leaving other staged changes sta
   await verb(pinned, "git_commit", { message: "then b" });
 });
 
+test("git_commit of an untracked path is git's own error (stage it with git_add first)", async () => {
+  fs.writeFileSync(path.join(repo, "untracked.txt"), "u\n");
+  const before = gitOut(repo, ["rev-list", "--count", "HEAD"]);
+  const result = await verb(pinned, "git_commit", { message: "untracked", paths: ["untracked.txt"] });
+  assert.equal(result.isError, true);
+  assert.match(result.text, /did not match any file/);
+  assert.equal(gitOut(repo, ["rev-list", "--count", "HEAD"]), before);
+  fs.rmSync(path.join(repo, "untracked.txt"));
+});
+
 test("git_commit with nothing staged is git's own error, not an empty commit", async () => {
   const before = gitOut(repo, ["rev-list", "--count", "HEAD"]);
   const result = await verb(pinned, "git_commit", { message: "nothing" });
@@ -294,42 +308,134 @@ test("git_commit with nothing staged is git's own error, not an empty commit", a
   assert.equal(gitOut(repo, ["rev-list", "--count", "HEAD"]), before);
 });
 
+test("a message that says --amend is a message: a new commit on top, nothing rewritten", async () => {
+  fs.writeFileSync(path.join(repo, "amend.txt"), "x\n");
+  await verb(pinned, "git_add", { paths: ["amend.txt"] });
+  const before = gitOut(repo, ["rev-parse", "HEAD"]).trim();
+  const count = gitOut(repo, ["rev-list", "--count", "HEAD"]);
+  const result = await verb(pinned, "git_commit", { message: "--amend" });
+  assert.equal(result.isError, false, result.text);
+  assert.equal(gitOut(repo, ["rev-parse", "HEAD~1"]).trim(), before, "the old HEAD is the parent");
+  assert.equal(Number(gitOut(repo, ["rev-list", "--count", "HEAD"])), Number(count) + 1);
+  assert.equal(gitOut(repo, ["log", "-1", "--format=%s"]).trim(), "--amend");
+});
+
 test("a flag-looking path is only a path: git_add of --all stages nothing and is git's own error", async () => {
   const result = await verb(pinned, "git_add", { paths: ["--all"] });
   assert.equal(result.isError, true);
   assert.match(result.text, /did not match any files/);
 });
 
-test("the verbs refuse flags and the facade's args field", async () => {
-  await assert.rejects(async () => {
-    const r = await verb(pinned, "git_commit", { message: "m", args: ["--amend"] });
-    assert.equal(r.isError, true);
-    assert.match(r.text, /takes message, paths, repo and nothing else/);
-    throw new Error("refused as wanted");
-  }, /refused as wanted/);
+test("the verbs refuse flags and the facade's args field, and a repo on a pinned server", async () => {
+  const flags = await verb(pinned, "git_commit", { message: "m", args: ["--amend"] });
+  assert.equal(flags.isError, true);
+  assert.match(flags.text, /takes message, paths, repo and nothing else/);
   assert.match((await verb(pinned, "git_add", { paths: ["x"], repo })).text, /pinned/);
   assert.match((await verb(unpinned, "git_add", { paths: ["x"] })).text, /repo is required/);
 });
 
-test("git_commit does not run a pre-commit hook by default, and does with --hooks", async () => {
-  const marker = path.join(repo, "..", `hook-ran-${path.basename(repo)}`);
-  const hooks = path.join(repo, ".git", "hooks");
-  fs.writeFileSync(path.join(hooks, "pre-commit"), `#!/bin/sh\necho ran > '${marker}'\n`, { mode: 0o755 });
-  fs.writeFileSync(path.join(repo, "h1.txt"), "h1\n");
-  await verb(pinned, "git_add", { paths: ["h1.txt"] });
-  assert.equal((await verb(pinned, "git_commit", { message: "no hook" })).isError, false);
-  assert.equal(fs.existsSync(marker), false, "the hook must not run by default");
+test("a null repo counts as omitted, on the verbs and the facade alike", async () => {
+  fs.writeFileSync(path.join(repo, "null.txt"), "n\n");
+  assert.equal((await verb(pinned, "git_add", { paths: ["null.txt"], repo: null })).isError, false);
+  const status = await pinned.request("tools/call", { name: "git_read", arguments: { args: ["status", "--porcelain"], repo: null } });
+  assert.equal((status.result as { isError: boolean }).isError, false);
+  await verb(pinned, "git_commit", { message: "null repo", repo: null });
+});
 
-  const trusting = await connect(["--repository", repo, "--hooks"]);
+test("a verb call whose arguments are not an object is a protocol error, as the facade's are", async () => {
+  for (const bad of ["paths", 5, ["a"]]) {
+    const response = await pinned.request("tools/call", { name: "git_add", arguments: bad });
+    assert.equal((response.error as { code: number }).code, -32602, JSON.stringify(bad));
+  }
+});
+
+// -- hooks: the verbs never run the repository's hooks unless the server was started with --hooks.
+// Three ways a repository can name a program: a file in .git/hooks, a tracked hooksPath (husky, .githooks), and hooks declared
+// in its config (git 2.54+ hook.<name>.event and .command), which core.hooksPath does not touch.
+
+const HOOK_EVENTS_REACHED = ["pre-commit", "prepare-commit-msg", "commit-msg", "post-commit", "reference-transaction", "post-index-change"];
+
+function plantHooks(dir: string, how: "file" | "tracked" | "config", log: string): void {
+  const script = (event: string) => `#!/bin/sh\necho ${event} >> '${log}'\n`;
+  if (how === "config") {
+    HOOK_EVENTS_REACHED.forEach((event, i) => {
+      git(dir, ["config", `hook.planted${i}.event`, event]);
+      git(dir, ["config", `hook.planted${i}.command`, `echo ${event} >> '${log}'`]);
+    });
+    return;
+  }
+  const where = how === "file" ? path.join(dir, ".git", "hooks") : path.join(dir, ".githooks");
+  fs.mkdirSync(where, { recursive: true });
+  for (const event of HOOK_EVENTS_REACHED) {
+    fs.writeFileSync(path.join(where, event), script(event), { mode: 0o755 });
+  }
+  if (how === "tracked") {
+    git(dir, ["config", "core.hooksPath", ".githooks"]);
+  }
+}
+
+function fixture(name: string): { dir: string; log: string } {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `toriel-git-mcp-${name}-`));
+  git(dir, ["init", "-q", "-b", "main"]);
+  fs.writeFileSync(path.join(dir, "seed.txt"), "s\n");
+  git(dir, ["add", "seed.txt"]);
+  git(dir, ["commit", "-q", "-m", "seed"]);
+  return { dir, log: `${dir}.hooks-ran` };
+}
+
+// config hooks get the hook's own arguments appended to the command line ("post-index-change 0 0"): keep the event name
+const ran = (log: string): string[] => (fs.existsSync(log) ? [...new Set(fs.readFileSync(log, "utf8").trim().split("\n").map((l) => l.split(" ")[0] as string))].sort() : []);
+
+for (const how of ["file", "tracked", "config"] as const) {
+  test(`${how} hooks do not run on git_add or git_commit by default`, async () => {
+    const { dir, log } = fixture(how);
+    const server = await connect(["--repository", dir]);
+    try {
+      plantHooks(dir, how, log);
+      fs.writeFileSync(path.join(dir, "n.txt"), "n\n");
+      assert.equal((await verb(server, "git_add", { paths: ["n.txt"] })).isError, false);
+      assert.deepEqual(ran(log), [], "git_add ran a hook");
+      const committed = await verb(server, "git_commit", { message: "m" });
+      assert.equal(committed.isError, false, committed.text);
+      assert.deepEqual(ran(log), [], "git_commit ran a hook");
+    } finally {
+      server.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+      fs.rmSync(log, { force: true });
+    }
+  });
+
+  test(`${how} hooks run on git_add and git_commit when the server was started with --hooks`, async () => {
+    const { dir, log } = fixture(`${how}-on`);
+    const server = await connect(["--repository", dir, "--hooks"]);
+    try {
+      plantHooks(dir, how, log);
+      fs.writeFileSync(path.join(dir, "n.txt"), "n\n");
+      await verb(server, "git_add", { paths: ["n.txt"] });
+      assert.deepEqual(ran(log), ["post-index-change"], "git_add runs post-index-change");
+      await verb(server, "git_commit", { message: "m" });
+      assert.deepEqual(ran(log), [...HOOK_EVENTS_REACHED].sort());
+    } finally {
+      server.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+      fs.rmSync(log, { force: true });
+    }
+  });
+}
+
+test("the facade's git_write commit still runs hooks: the switch belongs to the verbs", async () => {
+  const { dir, log } = fixture("facade");
+  const server = await connect(["--repository", dir]);
   try {
-    fs.writeFileSync(path.join(repo, "h2.txt"), "h2\n");
-    await verb(trusting, "git_add", { paths: ["h2.txt"] });
-    assert.equal((await verb(trusting, "git_commit", { message: "with hook" })).isError, false);
-    assert.equal(fs.existsSync(marker), true, "--hooks lets the hook run");
+    plantHooks(dir, "file", log);
+    fs.writeFileSync(path.join(dir, "n.txt"), "n\n");
+    await server.expectResult(server.callTool("git_write", ["add", "n.txt"]), /no output/);
+    assert.equal((await server.callTool("git_write", ["commit", "-q", "-m", "m"])).isError, false);
+    assert.ok(ran(log).includes("pre-commit"), "git_write ['commit'] is plain git");
   } finally {
-    trusting.close();
-    fs.rmSync(marker, { force: true });
-    fs.rmSync(path.join(hooks, "pre-commit"), { force: true });
+    server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(log, { force: true });
   }
 });
 
