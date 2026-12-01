@@ -6,10 +6,12 @@ const SERVER_INFO = { name: "toriel-git-mcp", version: "0.1.0" };
 
 interface Config {
   repository?: string;
+  hooks: boolean;
 }
 
 function parseArgs(argv: readonly string[]): Config {
   let repository: string | undefined;
+  let hooks = false;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--repository") {
@@ -19,6 +21,8 @@ function parseArgs(argv: readonly string[]): Config {
       }
       repository = path.resolve(value);
       i++;
+    } else if (arg === "--hooks") {
+      hooks = true;
     } else if (arg === "--help" || arg === "-h") {
       printHelp();
       process.exit(0);
@@ -26,7 +30,7 @@ function parseArgs(argv: readonly string[]): Config {
       fail(`unknown argument: ${arg}`);
     }
   }
-  return { repository };
+  return { repository, hooks };
 }
 
 function fail(message: string): never {
@@ -37,11 +41,14 @@ function fail(message: string): never {
 
 function printHelp(): void {
   process.stderr.write(
-    "usage: node src/index.ts [--repository <path>]\n\n" +
-      "MCP stdio server exposing git as three tools:\n" +
-      "  git_read  read-only commands (status, log, diff, ...)\n" +
-      "  git_write mutating commands (add, commit, rebase, ...)\n" +
-      "  git_net   network commands (push, pull, fetch, ...)\n\n" +
+    "usage: node src/index.ts [--repository <path>] [--hooks]\n\n" +
+      "MCP stdio server exposing git as five tools:\n" +
+      "  git_read   read-only commands (status, log, diff, ...)\n" +
+      "  git_write  mutating commands (rebase, reset, branch -D, ...)\n" +
+      "  git_net    network commands (push, pull, fetch, ...)\n" +
+      "  git_add    stage paths (named fields, no flags)\n" +
+      "  git_commit commit with a message (no amend, no flags)\n\n" +
+      "git_commit does not run the repository's hooks unless --hooks is given.\n\n" +
       "With --repository every call runs in that path. Without it, each call\n" +
       "must pass repo: a path to the repository or worktree to operate on.\n",
   );
@@ -49,7 +56,7 @@ function printHelp(): void {
 
 async function main(): Promise<void> {
   const config = parseArgs(process.argv.slice(2));
-  const handler: RpcHandler = createHandler(config.repository);
+  const handler: RpcHandler = createHandler(config.repository, { hooks: config.hooks });
   await serve(process.stdin, process.stdout, handler, SERVER_INFO);
 }
 

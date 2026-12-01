@@ -3,6 +3,12 @@ import path from "node:path";
 import { formatGitResult, runGit } from "./git.ts";
 import { classify, floorViolation, type GitClass } from "./policy.ts";
 import { invalidParams, type RpcHandler } from "./protocol.ts";
+import { REPO_PROPERTY, VERBS, verbNamed } from "./verbs.ts";
+
+export interface ServerOptions {
+  /** Let git_commit run the repository's hooks (--hooks). Off by default: a hook is a program the repository names. */
+  hooks?: boolean;
+}
 
 interface ToolSpec {
   name: string;
@@ -56,7 +62,7 @@ export function buildTools(repo?: string): ToolSpec[] {
       name: "git_write",
       gitClass: "write",
       description:
-        `Run a repository-mutating git command: add, commit, restore, switch, checkout, reset, revert, cherry-pick, rebase, merge, stash (push/pop/apply), branch/tag deletion or creation, and similar. No network operations. ${scope}`,
+        `Run a repository-mutating git command: restore, switch, checkout, reset, revert, cherry-pick, rebase, merge, stash (push/pop/apply), branch/tag deletion or creation, and similar. No network operations. For plain staging and committing prefer git_add and git_commit, which take named fields instead of arguments. ${scope}`,
       annotations: { destructiveHint: true },
     },
     {
@@ -69,17 +75,42 @@ export function buildTools(repo?: string): ToolSpec[] {
   ];
 }
 
-export function createHandler(repo?: string): RpcHandler {
+/** The repository a call runs in: the pinned one, or the one the call names; or why neither works. */
+function resolveRepo(pinned: string | undefined, requested: unknown): { path: string } | { error: string } {
+  if (pinned) {
+    return requested !== undefined ? { error: `this server is pinned to ${pinned}; omit the repo argument` } : { path: pinned };
+  }
+  if (typeof requested !== "string" || requested.trim() === "") {
+    return { error: 'repo is required: pass the path to the repository or worktree, e.g. { args: ["status"], repo: "/home/me/project" }' };
+  }
+  return { path: expandRepoPath(requested) };
+}
+
+export function createHandler(repo?: string, options: ServerOptions = {}): RpcHandler {
   const tools = buildTools(repo);
+  const verbScope = repo ? `All commands run in the pinned repository ${repo}; do not pass repo.` : "Every call must pass repo: a path to the repository or worktree to operate on (absolute or ~-prefixed).";
   return (method: string, params: unknown) => {
     if (method === "tools/list") {
       return {
-        tools: tools.map((tool) => ({
-          name: tool.name,
-          description: tool.description,
-          inputSchema: ARGS_SCHEMA,
-          annotations: tool.annotations,
-        })),
+        tools: [
+          ...tools.map((tool) => ({
+            name: tool.name,
+            description: tool.description,
+            inputSchema: ARGS_SCHEMA,
+            annotations: tool.annotations,
+          })),
+          ...VERBS.map((verb) => ({
+            name: verb.name,
+            description: `${verb.description} ${verbScope}`,
+            inputSchema: {
+              type: "object",
+              properties: { ...verb.properties, repo: REPO_PROPERTY },
+              required: verb.required,
+              additionalProperties: false,
+            },
+            annotations: verb.annotations,
+          })),
+        ],
       };
     }
 
@@ -87,6 +118,22 @@ export function createHandler(repo?: string): RpcHandler {
       name?: unknown;
       arguments?: { args?: unknown };
     };
+    const verb = verbNamed(name);
+    if (verb) {
+      const fields = (args ?? {}) as Record<string, unknown>;
+      const where = resolveRepo(repo, fields.repo);
+      if ("error" in where) {
+        return errorResult(where.error);
+      }
+      const built = verb.build(fields, { hooks: options.hooks === true });
+      if ("error" in built) {
+        return errorResult(built.error);
+      }
+      return runGit(where.path, built.argv, { config: built.config }).then((result) => {
+        const { text, isError } = formatGitResult(result);
+        return { content: [{ type: "text", text }], isError };
+      });
+    }
     const spec = tools.find((tool) => tool.name === name);
     if (!spec) {
       return errorResult(`unknown tool: ${String(name)}`);

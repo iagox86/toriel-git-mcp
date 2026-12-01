@@ -143,10 +143,10 @@ after(() => {
   }
 });
 
-test("pinned server lists the three scoped tools", async () => {
+test("pinned server lists the three scoped tools and the two typed write verbs", async () => {
   const response = await pinned.request("tools/list");
   const tools = response.result.tools as Array<{ name: string }>;
-  assert.deepEqual(tools.map((t) => t.name), ["git_read", "git_write", "git_net"]);
+  assert.deepEqual(tools.map((t) => t.name), ["git_read", "git_write", "git_net", "git_add", "git_commit"]);
 });
 
 test("pinned server runs a read command without a repo argument", async () => {
@@ -246,4 +246,95 @@ test("unpermitted subcommands are refused everywhere", async () => {
   await pinned.expectError(pinned.callTool("git_read", ["daemon"]), /not permitted/);
   await pinned.expectError(pinned.callTool("git_write", ["daemon"]), /not permitted/);
   await pinned.expectError(pinned.callTool("git_net", ["daemon"]), /not permitted/);
+});
+
+// --- git_add and git_commit: named fields, their own argv, hooks off unless --hooks
+
+async function verb(client: Client, name: string, args: Record<string, unknown>) {
+  const response = await client.request("tools/call", { name, arguments: args });
+  const result = response.result as { content: Array<{ text: string }>; isError: boolean };
+  return { isError: result.isError, text: result.content[0].text };
+}
+
+function gitOut(cwd: string, args: string[]): string {
+  return execFileSync("git", ["-C", cwd, ...args], { env: GIT_ENV, encoding: "utf8" });
+}
+
+test("git_add then git_commit commit new work, in a pinned repository and a worktree", async () => {
+  fs.writeFileSync(path.join(repo, "one.txt"), "1\n");
+  assert.equal((await verb(pinned, "git_add", { paths: ["one.txt"] })).isError, false);
+  assert.match(gitOut(repo, ["status", "--porcelain"]), /A\s+one\.txt/);
+  const committed = await verb(pinned, "git_commit", { message: "add one" });
+  assert.equal(committed.isError, false, committed.text);
+  assert.match(gitOut(repo, ["log", "--oneline", "-1"]), /add one/);
+
+  fs.writeFileSync(path.join(worktree, "two.txt"), "2\n");
+  await verb(unpinned, "git_add", { paths: ["two.txt"], repo: worktree });
+  const second = await verb(unpinned, "git_commit", { message: "add two", repo: worktree });
+  assert.equal(second.isError, false, second.text);
+  assert.match(gitOut(worktree, ["log", "--oneline", "-1"]), /add two/);
+});
+
+test("git_commit with paths commits only those, leaving other staged changes staged", async () => {
+  fs.writeFileSync(path.join(repo, "a.txt"), "a\n");
+  fs.writeFileSync(path.join(repo, "b.txt"), "b\n");
+  await verb(pinned, "git_add", { paths: ["a.txt", "b.txt"] });
+  assert.equal((await verb(pinned, "git_commit", { message: "only a", paths: ["a.txt"] })).isError, false);
+  assert.match(gitOut(repo, ["show", "--stat", "--format=", "HEAD"]), /a\.txt/);
+  assert.doesNotMatch(gitOut(repo, ["show", "--stat", "--format=", "HEAD"]), /b\.txt/);
+  assert.match(gitOut(repo, ["status", "--porcelain"]), /A\s+b\.txt/);
+  await verb(pinned, "git_commit", { message: "then b" });
+});
+
+test("git_commit with nothing staged is git's own error, not an empty commit", async () => {
+  const before = gitOut(repo, ["rev-list", "--count", "HEAD"]);
+  const result = await verb(pinned, "git_commit", { message: "nothing" });
+  assert.equal(result.isError, true);
+  assert.match(result.text, /nothing (added )?to commit|no changes/);
+  assert.equal(gitOut(repo, ["rev-list", "--count", "HEAD"]), before);
+});
+
+test("a flag-looking path is only a path: git_add of --all stages nothing and is git's own error", async () => {
+  const result = await verb(pinned, "git_add", { paths: ["--all"] });
+  assert.equal(result.isError, true);
+  assert.match(result.text, /did not match any files/);
+});
+
+test("the verbs refuse flags and the facade's args field", async () => {
+  await assert.rejects(async () => {
+    const r = await verb(pinned, "git_commit", { message: "m", args: ["--amend"] });
+    assert.equal(r.isError, true);
+    assert.match(r.text, /takes message, paths, repo and nothing else/);
+    throw new Error("refused as wanted");
+  }, /refused as wanted/);
+  assert.match((await verb(pinned, "git_add", { paths: ["x"], repo })).text, /pinned/);
+  assert.match((await verb(unpinned, "git_add", { paths: ["x"] })).text, /repo is required/);
+});
+
+test("git_commit does not run a pre-commit hook by default, and does with --hooks", async () => {
+  const marker = path.join(repo, "..", `hook-ran-${path.basename(repo)}`);
+  const hooks = path.join(repo, ".git", "hooks");
+  fs.writeFileSync(path.join(hooks, "pre-commit"), `#!/bin/sh\necho ran > '${marker}'\n`, { mode: 0o755 });
+  fs.writeFileSync(path.join(repo, "h1.txt"), "h1\n");
+  await verb(pinned, "git_add", { paths: ["h1.txt"] });
+  assert.equal((await verb(pinned, "git_commit", { message: "no hook" })).isError, false);
+  assert.equal(fs.existsSync(marker), false, "the hook must not run by default");
+
+  const trusting = await connect(["--repository", repo, "--hooks"]);
+  try {
+    fs.writeFileSync(path.join(repo, "h2.txt"), "h2\n");
+    await verb(trusting, "git_add", { paths: ["h2.txt"] });
+    assert.equal((await verb(trusting, "git_commit", { message: "with hook" })).isError, false);
+    assert.equal(fs.existsSync(marker), true, "--hooks lets the hook run");
+  } finally {
+    trusting.close();
+    fs.rmSync(marker, { force: true });
+    fs.rmSync(path.join(hooks, "pre-commit"), { force: true });
+  }
+});
+
+test("the facade still takes add and commit, so existing configs keep working", async () => {
+  fs.writeFileSync(path.join(repo, "legacy.txt"), "l\n");
+  await pinned.expectResult(pinned.callTool("git_write", ["add", "legacy.txt"]), /no output/);
+  assert.equal((await pinned.callTool("git_write", ["commit", "-q", "-m", "legacy"])).isError, false);
 });

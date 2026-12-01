@@ -45,13 +45,19 @@ test("malformed json returns a parse error with null id", async () => {
 const fakeHandler: RpcHandler = createHandler("/tmp");
 const unpinHandler: RpcHandler = createHandler();
 
-test("tools/list exposes exactly the three scoped tools with annotations", async () => {
+test("tools/list exposes the three scoped tools and the two typed write verbs with annotations", async () => {
   const response = await handleRpcMessage(rpc(3, "tools/list"), fakeHandler, SERVER_INFO);
-  const tools = response?.result.tools as Array<{ name: string; annotations: Record<string, unknown> }>;
-  assert.deepEqual(tools.map((t) => t.name), ["git_read", "git_write", "git_net"]);
+  const tools = response?.result.tools as Array<{ name: string; annotations: Record<string, unknown>; inputSchema: { required: string[]; properties: Record<string, unknown> } }>;
+  assert.deepEqual(tools.map((t) => t.name), ["git_read", "git_write", "git_net", "git_add", "git_commit"]);
   assert.equal(tools[0].annotations.readOnlyHint, true);
   assert.equal(tools[1].annotations.destructiveHint, true);
   assert.equal(tools[2].annotations.destructiveHint, true);
+  // the verbs can be granted as a class: not destructive, named fields instead of argv
+  assert.equal(tools[3].annotations.destructiveHint, false);
+  assert.equal(tools[4].annotations.destructiveHint, false);
+  assert.deepEqual(tools[3].inputSchema.required, ["paths"]);
+  assert.deepEqual(tools[4].inputSchema.required, ["message"]);
+  assert.ok("repo" in tools[4].inputSchema.properties);
 });
 
 async function callTool(id: number, name: string, args: unknown) {

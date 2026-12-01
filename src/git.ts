@@ -63,7 +63,7 @@ const MAX_OUTPUT_BYTES = 512 * 1024;
 export async function runGit(
   repo: string,
   args: readonly string[],
-  options: { timeoutMs?: number } = {},
+  options: { timeoutMs?: number; config?: readonly string[] } = {},
 ): Promise<GitResult> {
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   return new Promise((resolve) => {
@@ -74,8 +74,10 @@ export async function runGit(
     let done = false;
 
     // shell: false and an argv array - nothing here is ever interpreted by a
-    // shell, and -C is prepended by us, not the caller.
-    const child = spawn("git", ["-C", repo, ...args], {
+    // shell, and -C is prepended by us, not the caller. `config` is the
+    // server's own (a verb's fixed -c key=value pairs), never from input.
+    const configArgs = (options.config ?? []).flatMap((c) => ["-c", c]);
+    const child = spawn("git", [...configArgs, "-C", repo, ...args], {
       shell: false,
       env: sanitizeEnv(),
       stdio: ["ignore", "pipe", "pipe"],
