@@ -3,19 +3,44 @@ import path from "node:path";
 import { formatGitResult, runGit } from "./git.ts";
 import { classify, floorViolation, type GitClass } from "./policy.ts";
 import { invalidParams, type RpcHandler } from "./protocol.ts";
-import { REPO_PROPERTY, VERBS, verbNamed } from "./verbs.ts";
+import { buildVerbArgv, REPO_PROPERTY, VERB_TOOLS, type VerbName } from "./verbs.ts";
+import { WRITE_VERBS, type WriteVerb } from "./write-verbs.ts";
 
 export interface ServerOptions {
-  /** Let git_commit run the repository's hooks (--hooks). Off by default: a hook is a program the repository names. */
+  /** Let git_add and git_commit run the repository's hooks (--hooks). Off by default: a hook is a program the repository names. */
   hooks?: boolean;
 }
 
-interface ToolSpec {
+interface FacadeSpec {
   name: string;
   gitClass: GitClass;
   description: string;
+  inputSchema: Record<string, unknown>;
   annotations: Record<string, unknown>;
+  verb: false;
 }
+
+interface VerbSpec {
+  name: VerbName;
+  gitClass: "read";
+  description: string;
+  inputSchema: Record<string, unknown>;
+  annotations: { readOnlyHint: true };
+  verb: true;
+}
+
+/** A typed write verb (git_add, git_commit): named fields in, its own argv out, never gitClass "read". */
+interface WriteVerbSpec {
+  name: WriteVerb["name"];
+  gitClass: "write";
+  description: string;
+  inputSchema: Record<string, unknown>;
+  annotations: Record<string, unknown>;
+  verb: "write";
+  write: WriteVerb;
+}
+
+type ToolSpec = FacadeSpec | VerbSpec | WriteVerbSpec;
 
 const ARGS_SCHEMA = {
   type: "object",
@@ -50,102 +75,144 @@ export function buildTools(repo?: string): ToolSpec[] {
   const scope = repo
     ? `All commands run in the pinned repository ${repo}; do not pass repo.`
     : "Every call must pass repo: a path to the repository or worktree to operate on (absolute or ~-prefixed).";
-  return [
+  const facades: FacadeSpec[] = [
     {
       name: "git_read",
       gitClass: "read",
       description:
         `Run a read-only git command: status, log, diff, show, blame, branch (list forms), tag (list forms), stash list/show, config --get/--list, grep, rev-parse, ls-files, and similar. Mutating and network subcommands are rejected. ${scope}`,
+      inputSchema: ARGS_SCHEMA,
       annotations: { readOnlyHint: true },
+      verb: false,
     },
     {
       name: "git_write",
       gitClass: "write",
       description:
         `Run a repository-mutating git command: restore, switch, checkout, reset, revert, cherry-pick, rebase, merge, stash (push/pop/apply), branch/tag deletion or creation, and similar. No network operations. For plain staging and committing prefer git_add and git_commit, which take named fields instead of arguments. ${scope}`,
+      inputSchema: ARGS_SCHEMA,
       annotations: { destructiveHint: true },
+      verb: false,
     },
     {
       name: "git_net",
       gitClass: "net",
       description:
         `Run a network git command: push, pull, fetch, ls-remote, clone, submodule. Typically gated behind an approval rule in the permission config. ${scope}`,
+      inputSchema: ARGS_SCHEMA,
       annotations: { destructiveHint: true, openWorldHint: true },
+      verb: false,
     },
   ];
-}
-
-/**
- * The repository a call runs in: the pinned one, or the one the call names; or why neither works. Shared by the facade tools
- * and the verbs. A null `repo` counts as omitted, as a client that sends null for an unset field means it.
- */
-function resolveRepo(pinned: string | undefined, given: unknown): { path: string } | { error: string } {
-  const requested = given ?? undefined;
-  if (pinned) {
-    return requested !== undefined ? { error: `this server is pinned to ${pinned}; omit the repo argument` } : { path: pinned };
-  }
-  if (typeof requested !== "string" || requested.trim() === "") {
-    return { error: 'repo is required: pass the path to the repository or worktree, e.g. repo: "/home/me/project"' };
-  }
-  return { path: expandRepoPath(requested) };
+  // Structured verbs: typed params, server-built argv, read-class hardening
+  // inherited from the shared execution path.
+  const verbs: VerbSpec[] = VERB_TOOLS.map((tool) => ({
+    name: tool.name,
+    gitClass: "read",
+    description: tool.description,
+    inputSchema: tool.inputSchema,
+    annotations: tool.annotations,
+    verb: true,
+  }));
+  // Typed write verbs: named fields, server-built argv, hooks off unless --hooks. Not read-class, so no read hardening; their own
+  // floor is in write-verbs.ts.
+  const writeVerbs: WriteVerbSpec[] = WRITE_VERBS.map((write) => ({
+    name: write.name,
+    gitClass: "write",
+    description: `${write.description} ${scope}`,
+    inputSchema: {
+      type: "object",
+      properties: { ...write.properties, repo: REPO_PROPERTY },
+      required: write.required,
+      additionalProperties: false,
+    },
+    annotations: write.annotations,
+    verb: "write",
+    write,
+  }));
+  return [...facades, ...verbs, ...writeVerbs];
 }
 
 export function createHandler(repo?: string, options: ServerOptions = {}): RpcHandler {
   const tools = buildTools(repo);
-  const verbScope = repo ? `All commands run in the pinned repository ${repo}; do not pass repo.` : "Every call must pass repo: a path to the repository or worktree to operate on (absolute or ~-prefixed).";
   return (method: string, params: unknown) => {
     if (method === "tools/list") {
       return {
-        tools: [
-          ...tools.map((tool) => ({
-            name: tool.name,
-            description: tool.description,
-            inputSchema: ARGS_SCHEMA,
-            annotations: tool.annotations,
-          })),
-          ...VERBS.map((verb) => ({
-            name: verb.name,
-            description: `${verb.description} ${verbScope}`,
-            inputSchema: {
-              type: "object",
-              properties: { ...verb.properties, repo: REPO_PROPERTY },
-              required: verb.required,
-              additionalProperties: false,
-            },
-            annotations: verb.annotations,
-          })),
-        ],
+        tools: tools.map((tool) => ({
+          name: tool.name,
+          description: tool.description,
+          inputSchema: tool.inputSchema,
+          annotations: tool.annotations,
+        })),
       };
     }
 
-    const { name, arguments: args } = params as {
+    const { name, arguments: callParams } = params as {
       name?: unknown;
-      arguments?: { args?: unknown };
+      arguments?: unknown;
     };
-    const verb = verbNamed(name);
-    if (verb) {
-      if (args !== undefined && (typeof args !== "object" || args === null || Array.isArray(args))) {
-        throw invalidParams("arguments must be an object of named fields, e.g. { \"paths\": [\"a.txt\"] }");
-      }
-      const fields = (args ?? {}) as Record<string, unknown>;
-      const where = resolveRepo(repo, fields.repo);
-      if ("error" in where) {
-        return errorResult(where.error);
-      }
-      const built = verb.build(fields, { hooks: options.hooks === true });
-      if ("error" in built) {
-        return errorResult(built.error);
-      }
-      return runGit(where.path, built.argv, { config: built.config }).then((result) => {
-        const { text, isError } = formatGitResult(result);
-        return { content: [{ type: "text", text }], isError };
-      });
-    }
     const spec = tools.find((tool) => tool.name === name);
     if (!spec) {
       return errorResult(`unknown tool: ${String(name)}`);
     }
-    const argv = args?.args;
+
+    if (spec.verb === "write") {
+      // The typed write verbs: an object of named fields (git_add, git_commit), their own argv, and config that keeps the
+      // repository's hooks off unless the server was started with --hooks.
+      if (callParams !== undefined && (typeof callParams !== "object" || callParams === null || Array.isArray(callParams))) {
+        return errorResult(`parameters must be an object, e.g. { "paths": ["a.txt"] }`);
+      }
+      const fields = (callParams ?? {}) as Record<string, unknown>;
+      const where = resolveRepoPath(repo, fields.repo, '{ "paths": ["a.txt"], "repo": "/home/me/project" }');
+      if (where.error) {
+        return errorResult(where.error);
+      }
+      const made = spec.write.build(fields, { hooks: options.hooks === true });
+      if ("error" in made) {
+        return errorResult(made.error);
+      }
+      return runGit(where.path, made.argv, { gitClass: "write", config: made.config }).then((result) => {
+        const { text, isError } = formatGitResult(result);
+        return { content: [{ type: "text", text }], isError };
+      });
+    }
+
+    if (spec.verb) {
+      // Structured verbs take an object of typed params, not the args array.
+      // Omitted arguments is an empty object (every git_status/git_log param
+      // is optional).
+      if (
+        callParams !== undefined &&
+        (typeof callParams !== "object" || callParams === null || Array.isArray(callParams))
+      ) {
+        return errorResult(
+          `parameters must be an object, e.g. { rev: "HEAD" }`,
+        );
+      }
+      const record = (callParams ?? {}) as Record<string, unknown>;
+      const built = buildVerbArgv(spec.name, record);
+      if (built.error) {
+        return errorResult(built.error);
+      }
+      const repoResolution = resolveRepoPath(repo, record.repo ?? undefined, '{ rev: "HEAD", repo: "/home/me/project" }');
+      if (repoResolution.error) {
+        return errorResult(repoResolution.error);
+      }
+      // Defense in depth: server-built argv must pass the same floor the
+      // facades are held to. The builder guarantees it; the check is cheap.
+      const violation = floorViolation(built.argv);
+      if (violation) {
+        return errorResult(
+          `argument "${violation}" is rejected: it can escape the pinned repository, inject config, or invoke transport helpers`,
+        );
+      }
+      return runGit(repoResolution.path, built.argv, { gitClass: "read" }).then((result) => {
+        const { text, isError } = formatGitResult(result);
+        return { content: [{ type: "text", text }], isError };
+      });
+    }
+
+    const argv = (callParams as { args?: unknown } | undefined)?.args;
     if (!Array.isArray(argv) || argv.length === 0 || !argv.every((a) => typeof a === "string")) {
       throw invalidParams("args must be a non-empty array of strings, e.g. { args: [\"status\"] }");
     }
@@ -156,11 +223,10 @@ export function createHandler(repo?: string, options: ServerOptions = {}): RpcHa
       );
     }
 
-    const where = resolveRepo(repo, (args as { repo?: unknown } | undefined)?.repo);
-    if ("error" in where) {
-      return errorResult(where.error);
+    const repoResolution = resolveRepoPath(repo, (callParams as { repo?: unknown } | undefined)?.repo, '{ args: ["status"], repo: "/home/me/project" }');
+    if (repoResolution.error) {
+      return errorResult(repoResolution.error);
     }
-    const repoPath = where.path;
 
     const violation = floorViolation(argv);
     if (violation) {
@@ -180,11 +246,34 @@ export function createHandler(repo?: string, options: ServerOptions = {}): RpcHa
       );
     }
 
-    return runGit(repoPath, argv).then((result) => {
+    // actual === spec.gitClass past the check above; passing the class lets
+    // runGit apply read-class hardening (no-helper flags, GIT_ALLOW_PROTOCOL=file).
+    return runGit(repoResolution.path, argv, { gitClass: actual }).then((result) => {
       const { text, isError } = formatGitResult(result);
       return { content: [{ type: "text", text }], isError };
     });
   };
+}
+
+// Shared repo pin/expand handling for facades and verbs. Returns the path to
+// run in, or an error message for the response.
+function resolveRepoPath(
+  pinned: string | undefined,
+  requested: unknown,
+  example: string,
+): { path: string } | { error: string } {
+  // a null repo counts as omitted, as a client that sends null for an unset field means it
+  requested = requested ?? undefined;
+  if (pinned) {
+    if (requested !== undefined) {
+      return { error: `this server is pinned to ${pinned}; omit the repo argument` };
+    }
+    return { path: pinned };
+  }
+  if (typeof requested !== "string" || requested.trim() === "") {
+    return { error: `repo is required: pass the path to the repository or worktree, e.g. ${example}` };
+  }
+  return { path: expandRepoPath(requested) };
 }
 
 function errorResult(text: string): { content: [{ type: "text"; text: string }]; isError: true } {

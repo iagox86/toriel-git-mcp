@@ -1,7 +1,7 @@
 {
   "name": "toriel-git-mcp",
   "version": "0.1.0",
-  "description": "MCP server exposing git as three permission-scoped tools (read/write/net) and two typed write verbs (add/commit) over a pinned repository. No shell, no dependencies.",
+  "description": "MCP server exposing git as three permission-scoped facades (read/write/net), six structured read verbs and two typed write verbs (add/commit) over a pinned repository. No shell, no dependencies.",
   "type": "module",
   "private": true,
   "engines": {

@@ -45,19 +45,33 @@ test("malformed json returns a parse error with null id", async () => {
 const fakeHandler: RpcHandler = createHandler("/tmp");
 const unpinHandler: RpcHandler = createHandler();
 
-test("tools/list exposes the three scoped tools and the two typed write verbs with annotations", async () => {
+test("tools/list exposes the three facades, the six read verbs and the two typed write verbs", async () => {
   const response = await handleRpcMessage(rpc(3, "tools/list"), fakeHandler, SERVER_INFO);
-  const tools = response?.result.tools as Array<{ name: string; annotations: Record<string, unknown>; inputSchema: { required: string[]; properties: Record<string, unknown> } }>;
-  assert.deepEqual(tools.map((t) => t.name), ["git_read", "git_write", "git_net", "git_add", "git_commit"]);
+  const tools = response?.result.tools as Array<{ name: string; annotations: Record<string, unknown> }>;
+  assert.deepEqual(tools.map((t) => t.name), [
+    "git_read",
+    "git_write",
+    "git_net",
+    "git_status",
+    "git_diff",
+    "git_log",
+    "git_show",
+    "git_blame",
+    "git_grep",
+    "git_add",
+    "git_commit",
+  ]);
   assert.equal(tools[0].annotations.readOnlyHint, true);
   assert.equal(tools[1].annotations.destructiveHint, true);
   assert.equal(tools[2].annotations.destructiveHint, true);
-  // the verbs can be granted as a class: not destructive, named fields instead of argv
-  assert.equal(tools[3].annotations.destructiveHint, false);
-  assert.equal(tools[4].annotations.destructiveHint, false);
-  assert.deepEqual(tools[3].inputSchema.required, ["paths"]);
-  assert.deepEqual(tools[4].inputSchema.required, ["message"]);
-  assert.ok("repo" in tools[4].inputSchema.properties);
+  // the write verbs can be granted as a class: not destructive, named fields instead of argv
+  const writes = tools.slice(-2) as Array<{ name: string; annotations: Record<string, unknown>; inputSchema: { required: string[]; properties: Record<string, unknown> } }>;
+  assert.deepEqual(writes.map((t) => t.name), ["git_add", "git_commit"]);
+  assert.equal(writes[0].annotations.destructiveHint, false);
+  assert.equal(writes[1].annotations.destructiveHint, false);
+  assert.deepEqual(writes[0].inputSchema.required, ["paths"]);
+  assert.deepEqual(writes[1].inputSchema.required, ["message"]);
+  assert.ok("repo" in writes[1].inputSchema.properties);
 });
 
 async function callTool(id: number, name: string, args: unknown) {

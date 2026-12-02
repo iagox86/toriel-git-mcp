@@ -42,13 +42,16 @@ function fail(message: string): never {
 function printHelp(): void {
   process.stderr.write(
     "usage: node src/index.ts [--repository <path>] [--hooks]\n\n" +
-      "MCP stdio server exposing git as five tools:\n" +
+      "MCP stdio server exposing git as permission-scoped tools:\n" +
       "  git_read   read-only commands (status, log, diff, ...)\n" +
       "  git_write  mutating commands (rebase, reset, branch -D, ...)\n" +
       "  git_net    network commands (push, pull, fetch, ...)\n" +
-      "  git_add    stage paths (named fields, no flags)\n" +
-      "  git_commit commit with a message (no amend, no flags)\n\n" +
-      "git_commit does not run the repository's hooks unless --hooks is given.\n\n" +
+      "typed read verbs (named fields, read-only):\n" +
+      "  git_status git_diff git_log git_show git_blame git_grep\n" +
+      "typed write verbs (named fields, no flags):\n" +
+      "  git_add    stage paths\n" +
+      "  git_commit commit with a message (no amend)\n\n" +
+      "git_add and git_commit do not run the repository's hooks unless --hooks is given.\n\n" +
       "With --repository every call runs in that path. Without it, each call\n" +
       "must pass repo: a path to the repository or worktree to operate on.\n",
   );

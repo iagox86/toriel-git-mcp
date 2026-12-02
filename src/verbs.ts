@@ -1,147 +1,350 @@
-// Typed write verbs: git_add and git_commit. Unlike the git_write facade, which takes any argv, each of these takes a few named
-// fields and builds its own argv, so a permission layer can grant them as a class ("an agent may commit") without granting reset,
-// rebase or branch -D. Nothing a caller sends becomes a flag: paths always follow `--`, the message is the value of `-m`, and the
-// fixed parts (no --amend, no --allow-empty, no -a, no --no-verify) are not options at all. Pure, so it is unit tested directly.
+// Structured, verb-scoped read tools: typed JSON params in, pure argv out.
+// User input never becomes a git flag: every user string (revs, paths, the
+// grep pattern) must be non-empty and must not start with "-", and the git
+// grep pattern travels after a literal -e, so it cannot be parsed as an
+// option even if the rule above were bypassed.
+//
+// Execution goes through the existing read-class path (runGit with
+// gitClass "read"), so the no-helper flags, the core.fsmonitor pin,
+// GIT_ALLOW_PROTOCOL=file, and the environment stripping are inherited
+// from git.ts/policy.ts - nothing here duplicates any of it.
+//
+// Everything in this module is pure so it can be unit tested exhaustively
+// (test/verbs.test.ts).
 
-/**
- * Bounds on argv, not statements about repositories: how many paths, how long each (in bytes: a path is UTF-8 on the command
- * line), and how many in all. Linux limits one argument to 128 KiB and all of argv to about 2 MiB; these keep well inside.
- */
-export const MAX_PATHS = 1000;
-export const MAX_PATH_BYTES = 4096;
-export const MAX_PATHS_TOTAL_BYTES = 256 * 1024;
-/** The longest commit message, in bytes. */
-export const MAX_MESSAGE_BYTES = 64 * 1024;
+export type VerbName =
+  | "git_status"
+  | "git_diff"
+  | "git_log"
+  | "git_show"
+  | "git_blame"
+  | "git_grep";
 
-/**
- * Every hook event git knows (githooks(5), git 2.56). Config-declared hooks (hook.<name>.event and .command in the repository's
- * config) ignore core.hooksPath, but hook.<event>.enabled=false silences all hooks of an event, whatever their name.
- */
-export const HOOK_EVENTS: readonly string[] = [
-  "applypatch-msg", "pre-applypatch", "post-applypatch", "pre-commit", "pre-merge-commit", "prepare-commit-msg", "commit-msg",
-  "post-commit", "pre-rebase", "post-checkout", "post-merge", "pre-push", "pre-receive", "update", "proc-receive", "post-receive",
-  "post-update", "reference-transaction", "push-to-checkout", "pre-auto-gc", "post-rewrite", "sendemail-validate",
-  "fsmonitor-watchman", "p4-changelist", "p4-prepare-changelist", "p4-post-changelist", "p4-pre-submit", "post-index-change",
-];
-
-/**
- * Config the verbs run with unless the server was started with --hooks. A hook is a program the repository names, and the
- * tracked ones (husky, .githooks) are files an agent can edit; running them from a verb granted as a class would let an agent
- * run what it wrote. Two layers, since each misses what the other catches: core.hooksPath pointed at /dev/null makes every
- * file-based hook lookup fail (git treats that as "no hook"), and hook.<event>.enabled=false silences the hooks the repository's
- * config declares, which hooksPath does not touch. `git add` runs hooks too (post-index-change), so both verbs get this.
- */
-export const HOOKS_OFF: readonly string[] = ["core.hooksPath=/dev/null", ...HOOK_EVENTS.map((event) => `hook.${event}.enabled=false`)];
-
-export type VerbName = "git_add" | "git_commit";
-
-export interface Verb {
+export interface VerbTool {
   name: VerbName;
   description: string;
-  annotations: Record<string, unknown>;
-  /** The fields besides `repo`, which every verb takes and the server resolves. */
-  properties: Record<string, unknown>;
-  required: readonly string[];
-  /** The git arguments (after -C <repo>) and the `-c` config for them, or why the call is refused. */
-  build(args: Record<string, unknown>, options: { hooks: boolean }): { argv: string[]; config: string[] } | { error: string };
+  inputSchema: Record<string, unknown>;
+  annotations: { readOnlyHint: true };
 }
 
-function pathsOf(value: unknown, required: boolean): { paths: string[] } | { error: string } {
-  if (value === undefined) {
-    return required ? { error: "paths is required: a non-empty array of paths relative to the repository" } : { paths: [] };
-  }
-  if (!Array.isArray(value) || !value.every((p) => typeof p === "string")) {
-    return { error: 'paths must be an array of strings, e.g. ["src/a.ts", "README.md"]' };
-  }
-  if (required && value.length === 0) {
-    return { error: 'paths must not be empty (use ["."] for everything under the repository)' };
-  }
-  if (value.length > MAX_PATHS) {
-    return { error: `at most ${MAX_PATHS} paths per call (got ${value.length})` };
-  }
-  let total = 0;
-  for (const p of value as string[]) {
-    const bytes = Buffer.byteLength(p, "utf8");
-    total += bytes;
-    if (p === "" || bytes > MAX_PATH_BYTES || p.includes("\0")) {
-      return { error: `a path must be 1-${MAX_PATH_BYTES} bytes with no NUL byte` };
-    }
-  }
-  if (total > MAX_PATHS_TOTAL_BYTES) {
-    return { error: `the paths add up to ${total} bytes; at most ${MAX_PATHS_TOTAL_BYTES} per call` };
-  }
-  return { paths: value as string[] };
-}
+export type VerbResult = { argv: string[] } | { error: string };
 
-/** Refuse a field the verb does not have: `args` and friends are how an agent would try to smuggle in a flag. */
-function unknownField(args: Record<string, unknown>, allowed: readonly string[], verb: string): string | undefined {
-  const extra = Object.keys(args).filter((k) => !allowed.includes(k));
-  return extra.length > 0 ? `${verb} takes ${allowed.join(", ")} and nothing else (got ${extra.join(", ")})` : undefined;
-}
-
-const REPO_PROPERTY = {
+// repo is part of every verb schema: it is consumed by the server for the
+// pinned/expanded path and is never an argv input (it is listed in the
+// allowed keys so it is not flagged as an unknown parameter).
+export const REPO_PROPERTY = {
   type: "string",
-  description: "Path to the repository or worktree to operate on (absolute or ~-prefixed). Omit only when the server was started with --repository.",
+  description:
+    "Path to the repository or worktree to operate on (absolute or ~-prefixed). Omit only when the server was started with --repository.",
 } as const;
 
-export const VERBS: readonly Verb[] = [
+const PATHS_PROPERTY = {
+  type: "array",
+  items: { type: "string" },
+  description: "Limit the command to these paths (git pathspec). Omit for the whole tree.",
+} as const;
+
+export const VERB_TOOLS: readonly VerbTool[] = [
   {
-    name: "git_add",
+    name: "git_status",
     description:
-      "Stage files: git add -- <paths>. Paths are git pathspecs relative to the repository path (globs and :(...) magic work); use [\".\"] for everything. Takes no flags (no -f, -A, -p, -u). Deletions are staged with the same call naming the deleted path. Git hooks do not run unless the server was started with --hooks; filters a .gitattributes selects (LFS, say) still do.",
-    annotations: { destructiveHint: false, idempotentHint: true, openWorldHint: false },
-    properties: {
-      paths: { type: "array", items: { type: "string", minLength: 1, maxLength: MAX_PATH_BYTES }, minItems: 1, maxItems: MAX_PATHS, description: "Paths (pathspecs) to stage, relative to the repository path." },
+      "Show the working-tree state (git status --porcelain), optionally limited to paths.",
+    inputSchema: {
+      type: "object",
+      properties: { repo: REPO_PROPERTY, paths: PATHS_PROPERTY },
+      additionalProperties: false,
     },
-    required: ["paths"],
-    build(args, options) {
-      const bad = unknownField(args, ["paths", "repo"], "git_add");
-      if (bad) {
-        return { error: bad };
-      }
-      const p = pathsOf(args.paths, true);
-      if ("error" in p) {
-        return p;
-      }
-      return { argv: ["add", "--", ...p.paths], config: options.hooks ? [] : [...HOOKS_OFF] };
-    },
+    annotations: { readOnlyHint: true },
   },
   {
-    name: "git_commit",
+    name: "git_diff",
     description:
-      "Commit what is staged: git commit -m <message>. With paths (git pathspecs relative to the repository path), commit only those paths' current content and leave other staged changes staged; stage new files with git_add first, since an untracked path is an error. No --amend, no --allow-empty, no -a, no signing flags; git hooks do not run unless the server was started with --hooks. An empty commit is an error.",
-    annotations: { destructiveHint: false, idempotentHint: false, openWorldHint: false },
-    properties: {
-      message: { type: "string", minLength: 1, description: "The commit message, subject and body." },
-      paths: { type: "array", items: { type: "string", minLength: 1, maxLength: MAX_PATH_BYTES }, maxItems: MAX_PATHS, description: "Commit only these paths (pathspecs relative to the repository path). Omit to commit the staged changes." },
+      "Show the diff between two revs (git diff). Rev-to-rev only; use git_status for worktree state - a diff that touches the working tree would run clean/smudge attribute filters, which git has no flag to disable.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        repo: REPO_PROPERTY,
+        from: { type: "string", description: "Older rev to diff from." },
+        to: { type: "string", description: "Newer rev to diff to." },
+        paths: PATHS_PROPERTY,
+      },
+      required: ["from", "to"],
+      additionalProperties: false,
     },
-    required: ["message"],
-    build(args, options) {
-      const bad = unknownField(args, ["message", "paths", "repo"], "git_commit");
-      if (bad) {
-        return { error: bad };
-      }
-      const message = args.message;
-      if (typeof message !== "string" || message.trim() === "") {
-        return { error: "message is required: a non-empty string" };
-      }
-      if (message.includes("\0") || Buffer.byteLength(message, "utf8") > MAX_MESSAGE_BYTES) {
-        return { error: `the message must have no NUL byte and be at most ${MAX_MESSAGE_BYTES} bytes` };
-      }
-      const p = pathsOf(args.paths, false);
-      if ("error" in p) {
-        return p;
-      }
-      return {
-        argv: ["commit", "-m", message, ...(p.paths.length > 0 ? ["--", ...p.paths] : [])],
-        config: options.hooks ? [] : [...HOOKS_OFF],
-      };
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: "git_log",
+    description:
+      "List commits, one line each (git log --oneline), optionally starting at a rev and limited to paths.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        repo: REPO_PROPERTY,
+        rev: { type: "string", description: 'Rev to start at (default "HEAD").' },
+        maxCount: {
+          type: "integer",
+          minimum: 1,
+          maximum: 200,
+          description: "Number of commits to show (default 50, clamped to 1-200).",
+        },
+        paths: PATHS_PROPERTY,
+      },
+      additionalProperties: false,
     },
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: "git_show",
+    description: "Show a commit: its message and the diff it introduces (git show).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        repo: REPO_PROPERTY,
+        rev: { type: "string", description: "Rev to show." },
+      },
+      required: ["rev"],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: "git_blame",
+    description:
+      "Attribute each line of a tracked file to the commit that last touched it (git blame).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        repo: REPO_PROPERTY,
+        path: { type: "string", description: "Path of the file to blame." },
+        rev: { type: "string", description: "Rev to blame at (default: current content)." },
+      },
+      required: ["path"],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: "git_grep",
+    description:
+      "Search tracked file contents for a pattern (git grep -n). The pattern travels after a literal -e and can never be parsed as a flag.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        repo: REPO_PROPERTY,
+        pattern: {
+          type: "string",
+          description: "Pattern to search for (regex unless fixedStrings is true).",
+        },
+        paths: PATHS_PROPERTY,
+        ignoreCase: { type: "boolean", description: "Case-insensitive match (git grep -i)." },
+        fixedStrings: {
+          type: "boolean",
+          description: "Treat the pattern as a literal string, not a regex (git grep -F).",
+        },
+      },
+      required: ["pattern"],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true },
   },
 ];
 
-export function verbNamed(name: unknown): Verb | undefined {
-  return VERBS.find((v) => v.name === name);
+// Allowed parameters per verb. Anything outside this set is refused by
+// buildVerbArgv (the schema's additionalProperties:false refuses it at the
+// client layer too; this is the server-side copy of that check).
+const VERB_PARAMS: Record<VerbName, readonly string[]> = {
+  git_status: ["repo", "paths"],
+  git_diff: ["repo", "from", "to", "paths"],
+  git_log: ["repo", "rev", "maxCount", "paths"],
+  git_show: ["repo", "rev"],
+  git_blame: ["repo", "path", "rev"],
+  git_grep: ["repo", "pattern", "paths", "ignoreCase", "fixedStrings"],
+};
+
+function checkString(key: string, value: unknown): { value: string } | { error: string } {
+  if (typeof value !== "string") {
+    return { error: `${key} must be a string` };
+  }
+  if (value.length === 0) {
+    return { error: `${key} must be a non-empty string` };
+  }
+  if (value.startsWith("-")) {
+    return { error: `${key} must not start with "-"` };
+  }
+  if (value.includes("\0")) {
+    return { error: `${key} must not contain NUL bytes` };
+  }
+  return { value };
 }
 
-export { REPO_PROPERTY };
+function checkOptionalString(
+  key: string,
+  value: unknown,
+): { value?: string } | { error: string } {
+  if (value === undefined) {
+    return { value: undefined };
+  }
+  return checkString(key, value);
+}
+
+function checkPaths(key: string, value: unknown): { value: string[] } | { error: string } {
+  if (value === undefined) {
+    return { value: [] };
+  }
+  if (!Array.isArray(value)) {
+    return { error: `${key} must be an array of strings` };
+  }
+  for (let i = 0; i < value.length; i++) {
+    const checked = checkString(`${key}[${i}]`, value[i]);
+    if ("error" in checked) {
+      return checked;
+    }
+  }
+  return { value: value as string[] };
+}
+
+function checkOptionalBoolean(key: string, value: unknown): { value: boolean } | { error: string } {
+  if (value === undefined) {
+    return { value: false };
+  }
+  if (typeof value !== "boolean") {
+    return { error: `${key} must be a boolean` };
+  }
+  return { value };
+}
+
+function pathSuffix(paths: string[]): string[] {
+  return paths.length > 0 ? ["--", ...paths] : [];
+}
+
+// Builds the argv for a verb call from its typed params. Pure: no I/O, no
+// global state. Returns { argv } or { error } with the first problem found.
+// The built argv always runs through the read-class path; it is verified in
+// tests to pass floorViolation as defense in depth.
+export function buildVerbArgv(name: string, params: unknown): VerbResult {
+  if (typeof name !== "string" || !(name in VERB_PARAMS)) {
+    return { error: `unknown verb: ${String(name)}` };
+  }
+  if (typeof params !== "object" || params === null || Array.isArray(params)) {
+    return { error: "params must be an object" };
+  }
+  const record = params as Record<string, unknown>;
+  const allowed = VERB_PARAMS[name as VerbName];
+  for (const key of Object.keys(record)) {
+    if (!allowed.includes(key)) {
+      return { error: `unknown parameter: ${key}` };
+    }
+  }
+  switch (name) {
+    case "git_status": {
+      const paths = checkPaths("paths", record.paths);
+      if ("error" in paths) {
+        return paths;
+      }
+      return { argv: ["status", "--porcelain", ...pathSuffix(paths.value)] };
+    }
+    case "git_diff": {
+      const from = checkString("from", record.from);
+      if ("error" in from) {
+        return from;
+      }
+      const to = checkString("to", record.to);
+      if ("error" in to) {
+        return to;
+      }
+      const paths = checkPaths("paths", record.paths);
+      if ("error" in paths) {
+        return paths;
+      }
+      // Rev-to-rev only, on purpose: worktree-involving diffs would run
+      // clean/smudge attribute filters, which git cannot disable. The `--`
+      // always terminates the rev list: without it, two positional args that
+      // are outside paths make git fall into implicit --no-index mode and
+      // READ ARBITRARY HOST FILES (found by review, 2026-11-06).
+      return { argv: ["diff", from.value, to.value, "--", ...paths.value] };
+    }
+    case "git_log": {
+      const rev = checkOptionalString("rev", record.rev);
+      if ("error" in rev) {
+        return rev;
+      }
+      let maxCount = 50;
+      if (record.maxCount !== undefined) {
+        if (!Number.isInteger(record.maxCount)) {
+          return { error: "maxCount must be an integer" };
+        }
+        maxCount = Math.min(200, Math.max(1, record.maxCount));
+      }
+      const paths = checkPaths("paths", record.paths);
+      if ("error" in paths) {
+        return paths;
+      }
+      return {
+        argv: [
+          "log",
+          "--oneline",
+          "-n",
+          String(maxCount),
+          rev.value ?? "HEAD",
+          "--",
+          ...paths.value,
+        ],
+      };
+    }
+    case "git_show": {
+      const rev = checkString("rev", record.rev);
+      if ("error" in rev) {
+        return rev;
+      }
+      // Trailing -- removes the rev-vs-filename ambiguity when a rev names
+      // (or shadows) a worktree file.
+      return { argv: ["show", rev.value, "--"] };
+    }
+    case "git_blame": {
+      const path = checkString("path", record.path);
+      if ("error" in path) {
+        return path;
+      }
+      const rev = checkOptionalString("rev", record.rev);
+      if ("error" in rev) {
+        return rev;
+      }
+      // Blame is pinned to a rev (default HEAD): rev-less blame consults the
+      // working tree and runs clean/smudge attribute filters on dirty files.
+      return { argv: ["blame", rev.value ?? "HEAD", "--", path.value] };
+    }
+    case "git_grep": {
+      const pattern = checkString("pattern", record.pattern);
+      if ("error" in pattern) {
+        return pattern;
+      }
+      const paths = checkPaths("paths", record.paths);
+      if ("error" in paths) {
+        return paths;
+      }
+      const ignoreCase = checkOptionalBoolean("ignoreCase", record.ignoreCase);
+      if ("error" in ignoreCase) {
+        return ignoreCase;
+      }
+      const fixedStrings = checkOptionalBoolean("fixedStrings", record.fixedStrings);
+      if ("error" in fixedStrings) {
+        return fixedStrings;
+      }
+      // -e form: the pattern is the value of a flag, never parsed itself as
+      // an option.
+      return {
+        argv: [
+          "grep",
+          "-n",
+          ...(ignoreCase.value ? ["-i"] : []),
+          ...(fixedStrings.value ? ["-F"] : []),
+          "-e",
+          pattern.value,
+          ...pathSuffix(paths.value),
+        ],
+      };
+    }
+  }
+  return { error: `unknown verb: ${String(name)}` };
+}
